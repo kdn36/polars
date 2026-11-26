@@ -1834,7 +1834,7 @@ impl SourcesToFileInfo {
 
         let exact_row_count = unified_scan_args
             .row_count
-            .map(|(total, deleted)| total - deleted);
+            .map(|(total, deleted)| total.saturating_sub(deleted));
 
         let cloud_options = unified_scan_args.cloud_options.as_ref();
 
@@ -2145,6 +2145,8 @@ impl SourcesToFileInfo {
         >,
         verbose: bool,
     ) -> PolarsResult<(FileInfo, FileScanIR)> {
+        unified_scan_args.normalize_deletes(sources.len())?;
+
         // Only cache non-empty paths. Others are directly parsed.
         let paths = match sources {
             ScanSources::Paths(paths) if !paths.is_empty() => paths.clone(),
