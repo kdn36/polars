@@ -362,6 +362,8 @@ def _candidate_tasks(
     """
     from pyiceberg.manifest import ManifestContent
 
+    from polars.io.iceberg._planning import plan_files
+
     tasks = _filtered_tasks(table, row_filter)
     snapshot = table.current_snapshot()
     if not tasks or snapshot is None:
@@ -370,7 +372,7 @@ def _candidate_tasks(
     manifests = snapshot.manifests(table.io)
     if all(m.content != ManifestContent.DELETES for m in manifests):
         return tasks
-    complete = {t.file.file_path: t for t in table.scan().plan_files()}
+    complete = {t.file.file_path: t for t in plan_files(table.scan())}
     return [complete[t.file.file_path] for t in tasks]
 
 
@@ -378,15 +380,15 @@ def _filtered_tasks(
     table: pyiceberg.table.Table, row_filter: pyiceberg.expressions.BooleanExpression
 ) -> list[FileScanTask]:
     """`table`'s scan tasks pruned by `row_filter`, where PyIceberg can do that."""
+    from polars.io.iceberg._planning import plan_files
+
     if _float_identity_partitions(table):
-        return list(table.scan().plan_files())
+        return plan_files(table.scan())
     try:
-        return list(
-            table.scan(row_filter=_pruning_filter(table, row_filter)).plan_files()
-        )
+        return plan_files(table.scan(row_filter=_pruning_filter(table, row_filter)))
     except TypeError:
         # PyIceberg's residual evaluator compares null partition values (eg: under OR)
-        return list(table.scan().plan_files())
+        return plan_files(table.scan())
 
 
 def _write_rows(
