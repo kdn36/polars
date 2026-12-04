@@ -12313,7 +12313,7 @@ def test_scan_iceberg_equality_and_position_deletes(
 
     tbl = _equality_table(tmp_path)
     if kind == "upsert":
-        tbl.append(pa.table({"k": [5, 6], "v": ["old", "x"]}))
+        tbl.append(pa.table({"k": [5, 6, 8], "v": ["old", "x", "z"]}))
         # The equality delete removes the old row, the position delete `new 1`.
         tbl = _add_equality_deletes(
             tbl,
@@ -12324,7 +12324,7 @@ def test_scan_iceberg_equality_and_position_deletes(
         )
         # Applies to both data files.
         tbl = _add_equality_deletes(tbl, _keys(6, 7), [1])
-        expect = [(5, "new 2")]
+        expect = [(5, "new 2"), (8, "z")]
         masks = ["Iceberg(<1 deletion>)", "None"]
     elif kind == "deletion_vector":
         tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
@@ -12356,12 +12356,15 @@ def test_scan_iceberg_equality_and_position_deletes(
 
     q = pl.scan_iceberg(tbl)
     assert sorted(q.collect().rows()) == expect
+    # Removes the first live row.
+    live_filter = pl.col("v") != expect[0][1]
+    assert sorted(q.filter(live_filter).collect().rows()) == expect[1:]
     # A slice in the scan makes every file use two passes.
     queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
         lambda q: q,
         lambda q: q.select("v"),
         lambda q: q.select(pl.len()),
-        lambda q: q.filter(pl.col("v") != "x"),
+        lambda q: q.filter(live_filter),
     ]
     for query in queries:
         assert_frame_equal(

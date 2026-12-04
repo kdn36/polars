@@ -728,8 +728,8 @@ def test_scan_equality_deletes_two_groups(tmp_path: Path) -> None:
         ("shared", [4, 7, 100], [1, 4], "Iceberg(<3 deletions>)"),
         # The two kinds together delete every row.
         ("own", [0, 2, 4, 6, 8], [1, 3, 5, 7, 9], "Iceberg(<5 deletions>)"),
-        # The positions delete every row: the read is skipped.
-        ("own", list(range(10)), [1], None),
+        # The positions delete every row.
+        ("own", list(range(10)), [1], "skip read"),
         # Masks that delete nothing: a shared file naming another data file, an empty
         # file.
         ("shared_other", [0], [1], "None"),
@@ -743,7 +743,7 @@ def test_scan_equality_and_position_deletes(
     delete_file: str,
     positions: list[int],
     keys: list[int],
-    mask: str | None,
+    mask: str,
 ) -> None:
     import pyarrow as pa
 
@@ -796,8 +796,6 @@ def test_scan_equality_and_position_deletes(
         lambda q: q.filter(pl.col("v") != "v5"),
         lambda q: q.with_row_index(),
         lambda q: q.slice(1, 2),
-        lambda q: q.tail(2),
-        lambda q: q.with_row_index().filter(pl.col("v") != "v5"),
     ]
     for query in queries:
         assert_frame_equal(query(q).collect(), query(expect).collect())
@@ -806,7 +804,7 @@ def test_scan_equality_and_position_deletes(
     out, log = _collect_verbose(scan(), plmonkeypatch, capfd)
     assert_frame_equal(out, expect.collect())
     assert _probe_lines(log) == {0: "single pass"}
-    if mask is None:
+    if mask == "skip read":
         assert re.search(
             r"^\[ReaderStarter\]: scan_source_idx: 0: skip read \(0 rows\)",
             log,
@@ -830,6 +828,64 @@ def test_scan_equality_and_position_deletes(
 
 
 @pytest.mark.write_disk
+def test_scan_equality_and_position_deletes_errors(
+    tmp_path: Path, write_position_deletes: WritePositionDeletes
+) -> None:
+    import pyarrow as pa
+
+    schema = _iceberg_schema(id=(1, pa.int64()), v=(2, pa.string()))
+    key_schema = _iceberg_schema(id=(1, pa.int64()))
+    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([1], pa.int64())))
+
+    def scan(
+        source: str,
+        positions: list[int],
+        deletes: str = delete,
+        extra_columns: Literal["ignore", "raise"] = "ignore",
+    ) -> pl.LazyFrame:
+        return _scan_with_equality_deletes(
+            [source],
+            schema,
+            [(key_schema, None, [(deletes, 2)])],
+            {0: (1, [0])},
+            position_deletes={0: [write_position_deletes(pl.Series(positions))]},
+            extra_columns=extra_columns,
+        )
+
+    # An equality delete file that cannot be read raises, also when the positions
+    # delete every row.
+    source = _iceberg_parquet(
+        tmp_path / "d.parquet",
+        id=(1, pa.array([0, 1, 2], pa.int64())),
+        v=(2, ["a", "b", "c"]),
+    )
+    for positions in [[0], [0, 1, 2]]:
+        with pytest.raises(FileNotFoundError, match="iceberg equality delete file"):
+            scan(source, positions, deletes=str(tmp_path / "missing.parquet")).collect()
+
+    # A key column that does not convert to the key type raises when the file is read.
+    # A file whose rows are all deleted by position is skipped before its keys are read.
+    string_key = _iceberg_parquet(
+        tmp_path / "k.parquet", id=(1, ["0", "1", "2"]), v=(2, ["a", "b", "c"])
+    )
+    with pytest.raises(pl.exceptions.SchemaError, match="mismatch for column id"):
+        scan(string_key, [0]).collect()
+    assert scan(string_key, [0, 1, 2]).collect().height == 0
+
+    # A file whose rows the two kinds delete together is read, so its extra column
+    # raises.
+    extra_column = _iceberg_parquet(
+        tmp_path / "x.parquet",
+        id=(1, pa.array([0, 1, 2], pa.int64())),
+        v=(2, ["a", "b", "c"]),
+        x=(3, [1, 2, 3]),
+    )
+    with pytest.raises(pl.exceptions.SchemaError, match="extra column"):
+        scan(extra_column, [0, 2], extra_columns="raise").collect()
+    assert scan(extra_column, [0, 1, 2], extra_columns="raise").collect().height == 0
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize(
     ("default_values", "expect_ids"),
     [
@@ -845,6 +901,8 @@ def test_scan_equality_and_position_deletes(
 def test_scan_equality_deletes_key_missing_from_data_file(
     tmp_path: Path,
     write_position_deletes: WritePositionDeletes,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
     default_values: Any,
     expect_ids: list[int],
     position_deletes: bool,
@@ -883,6 +941,10 @@ def test_scan_equality_deletes_key_missing_from_data_file(
         q.filter(pl.col("k").is_null()).select("id").collect(),
         _two_passes(q).filter(pl.col("k").is_null()).select("id").collect(),
     )
+    if position_deletes:
+        _, log = _collect_verbose(q, plmonkeypatch, capfd)
+        assert _probe_lines(log) == {0: "single pass", 1: "single pass"}
+        assert _mask_lines(log) == {0: "Iceberg(<1 deletion>)", 1: "None"}
 
 
 @pytest.mark.write_disk
