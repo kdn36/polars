@@ -12296,34 +12296,83 @@ def test_scan_iceberg_equality_deletes_key_date_to_timestamp(tmp_path: Path) -> 
 
 
 @pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_upsert_in_one_commit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["upsert", "deletion_vector", "shared"])
+def test_scan_iceberg_equality_and_position_deletes(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
     import pyarrow as pa
 
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [5, 6], "v": ["old", "x"]}))
-    # The equality delete removes the old row, the position delete `new 1`.
-    tbl = _add_equality_deletes(
-        tbl,
-        _keys(5),
-        [1],
-        data=pa.table({"k": [5, 5], "v": ["new 1", "new 2"]}),
-        position_deletes={"data": [0]},
+    from tests.unit.io.test_scan_row_deletion import (
+        _collect_verbose,
+        _mask_lines,
+        _probe_lines,
     )
 
-    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(5, "new 2"), (6, "x")]
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_with_deletion_vector(tmp_path: Path) -> None:
-    import pyarrow as pa
-
     tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
-    path = next(iter(tbl.scan().plan_files())).file.file_path
-    tbl = _add_position_deletes(tbl, {path: [0]}, deletion_vectors=True)
-    tbl = _add_equality_deletes(tbl, _keys(3), [1])
+    if kind == "upsert":
+        tbl.append(pa.table({"k": [5, 6], "v": ["old", "x"]}))
+        # The equality delete removes the old row, the position delete `new 1`.
+        tbl = _add_equality_deletes(
+            tbl,
+            _keys(5),
+            [1],
+            data=pa.table({"k": [5, 5, 7], "v": ["new 1", "new 2", "y"]}),
+            position_deletes={"data": [0]},
+        )
+        # Applies to both data files.
+        tbl = _add_equality_deletes(tbl, _keys(6, 7), [1])
+        expect = [(5, "new 2")]
+        masks = ["Iceberg(<1 deletion>)", "None"]
+    elif kind == "deletion_vector":
+        tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
+        path = next(iter(tbl.scan().plan_files())).file.file_path
+        tbl = _add_position_deletes(tbl, {path: [0]}, deletion_vectors=True)
+        tbl = _add_equality_deletes(tbl, _keys(3), [1])
+        expect = [(2, "b"), (4, "d")]
+        masks = ["Iceberg(<1 deletion>)"]
+    else:
+        paths: list[str] = []
+        for ks in [[1, 2, 3], [4, 5, 6], [7, 8, 9]]:
+            tbl.append(pa.table({"k": ks, "v": [str(x) for x in ks]}))
+            paths += [
+                t.file.file_path
+                for t in tbl.scan().plan_files()
+                if t.file.file_path not in paths
+            ]
+        # Without path bounds, the delete file is listed for all three data files. It
+        # deletes rows of the first two.
+        tbl = _add_position_deletes(
+            tbl,
+            {paths[0]: [0], paths[1]: [1]},
+            single_delete_file=True,
+            path_bounds=False,
+        )
+        tbl = _add_equality_deletes(tbl, _keys(3, 5, 8), [1])
+        expect = [(2, "2"), (4, "4"), (6, "6"), (7, "7"), (9, "9")]
+        masks = ["Iceberg(<1 deletion>)", "Iceberg(<1 deletion>)", "None"]
 
-    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(2, "b"), (4, "d")]
+    q = pl.scan_iceberg(tbl)
+    assert sorted(q.collect().rows()) == expect
+    # A slice in the scan makes every file use two passes.
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda q: q,
+        lambda q: q.select("v"),
+        lambda q: q.select(pl.len()),
+        lambda q: q.filter(pl.col("v") != "x"),
+    ]
+    for query in queries:
+        assert_frame_equal(
+            query(q).collect(),
+            query(q.head(10**9)).collect(),
+            check_row_order=False,
+        )
+
+    _, log = _collect_verbose(pl.scan_iceberg(tbl), plmonkeypatch, capfd)
+    assert list(_probe_lines(log).values()) == ["single pass"] * len(masks)
+    assert sorted(_mask_lines(log).values()) == masks
 
 
 @pytest.mark.write_disk

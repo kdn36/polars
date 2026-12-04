@@ -719,40 +719,114 @@ def test_scan_equality_deletes_two_groups(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("positions", [[0], [0, 100]])
+@pytest.mark.parametrize(
+    ("delete_file", "positions", "keys", "mask"),
+    [
+        # Row 4 is deleted by both kinds; row 7 by position, in a later row group than
+        # the equality deletes; position 100 is past the end of the file.
+        ("own", [4, 7, 100], [1, 4], "Iceberg(<3 deletions>)"),
+        ("shared", [4, 7, 100], [1, 4], "Iceberg(<3 deletions>)"),
+        # The two kinds together delete every row.
+        ("own", [0, 2, 4, 6, 8], [1, 3, 5, 7, 9], "Iceberg(<5 deletions>)"),
+        # The positions delete every row: the read is skipped.
+        ("own", list(range(10)), [1], None),
+        # Masks that delete nothing: a shared file naming another data file, an empty
+        # file.
+        ("shared_other", [0], [1], "None"),
+        ("own", [], [1], "None"),
+    ],
+)
 def test_scan_equality_and_position_deletes(
     tmp_path: Path,
-    write_position_deletes: WritePositionDeletes,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    delete_file: str,
     positions: list[int],
-    shared: bool,
+    keys: list[int],
+    mask: str | None,
 ) -> None:
     import pyarrow as pa
 
+    # Row groups of 3 rows.
     source = _iceberg_parquet(
-        tmp_path / "d.parquet", row_group_size=4, id=(1, pa.array(range(6), pa.int64()))
+        tmp_path / "d.parquet",
+        row_group_size=3,
+        id=(1, pa.array(range(10), pa.int64())),
+        v=(2, [f"v{i}" for i in range(10)]),
     )
-    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([3], pa.int64())))
-    schema = _iceberg_schema(id=(1, pa.int64()))
-    q = _scan_with_equality_deletes(
-        [source],
-        schema,
-        [(schema, None, [(delete, 2)])],
-        {0: (1, [0])},
-        # Shorter than the file, or past its end.
-        position_deletes=(
-            # The delete rows name the data file path "".
-            {0: ("", [(write_position_deletes(pl.Series(positions)), True)])}
-            if shared
-            else {0: [write_position_deletes(pl.Series(positions))]}
-        ),
+    delete = _iceberg_parquet(
+        tmp_path / "e.parquet", id=(1, pa.array(keys, pa.int64()))
     )
+    position_file = str(tmp_path / "p.parquet")
+    pl.DataFrame(
+        {
+            "file_path": ["other" if delete_file == "shared_other" else ""]
+            * len(positions),
+            "pos": positions,
+        },
+        schema={"file_path": pl.String, "pos": pl.Int64},
+    ).write_parquet(position_file)
 
-    expect = pl.DataFrame({"id": [1, 2, 4, 5]})
-    assert_frame_equal(q.collect(), expect)
-    assert q.select(pl.len()).collect().item() == 4
-    assert_frame_equal(q.with_row_index().collect(), expect.with_row_index())
-    assert_frame_equal(q.slice(1, 2).collect(), expect.slice(1, 2))
+    # A new scan per verbose query: a scan whose schema is resolved takes no row index.
+    def scan() -> pl.LazyFrame:
+        return _scan_with_equality_deletes(
+            [source],
+            _iceberg_schema(id=(1, pa.int64()), v=(2, pa.string())),
+            [(_iceberg_schema(id=(1, pa.int64())), None, [(delete, 2)])],
+            {0: (1, [0])},
+            # The delete rows name the data file path "".
+            position_deletes=(
+                {0: [position_file]}
+                if delete_file == "own"
+                else {0: ("", [(position_file, True)])}
+            ),
+        )
+
+    q = scan()
+    deleted = set(keys) | (set() if delete_file == "shared_other" else set(positions))
+    ids = [i for i in range(10) if i not in deleted]
+    expect = pl.LazyFrame(
+        {"id": ids, "v": [f"v{i}" for i in ids]},
+        schema={"id": pl.Int64, "v": pl.String},
+    )
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda q: q,
+        lambda q: q.select("v"),
+        lambda q: q.select(pl.len()),
+        lambda q: q.filter(pl.col("v") != "v5"),
+        lambda q: q.with_row_index(),
+        lambda q: q.slice(1, 2),
+        lambda q: q.tail(2),
+        lambda q: q.with_row_index().filter(pl.col("v") != "v5"),
+    ]
+    for query in queries:
+        assert_frame_equal(query(q).collect(), query(expect).collect())
+        assert_frame_equal(query(_two_passes(q)).collect(), query(expect).collect())
+
+    out, log = _collect_verbose(scan(), plmonkeypatch, capfd)
+    assert_frame_equal(out, expect.collect())
+    assert _probe_lines(log) == {0: "single pass"}
+    if mask is None:
+        assert re.search(
+            r"^\[ReaderStarter\]: scan_source_idx: 0: skip read \(0 rows\)",
+            log,
+            re.MULTILINE,
+        )
+    else:
+        assert _mask_lines(log) == {0: mask}
+
+    # A slice or row index in the scan needs the positions of all deleted rows.
+    cases: list[tuple[Callable[[pl.LazyFrame], pl.LazyFrame], str]] = [
+        (lambda q: q.tail(2), "two passes (slice)"),
+        (
+            lambda q: q.with_row_index().filter(pl.col("v") != "v5"),
+            "two passes (row index)",
+        ),
+    ]
+    for query, path in cases:
+        out, log = _collect_verbose(query(scan()), plmonkeypatch, capfd)
+        assert_frame_equal(out, query(expect).collect())
+        assert _probe_lines(log) == {0: path}
 
 
 @pytest.mark.write_disk
@@ -767,8 +841,13 @@ def test_scan_equality_and_position_deletes(
         (({2: pl.Series([5, None], dtype=pl.Int64)}, {}, {}), [1, 2, 4]),
     ],
 )
+@pytest.mark.parametrize("position_deletes", [False, True])
 def test_scan_equality_deletes_key_missing_from_data_file(
-    tmp_path: Path, default_values: Any, expect_ids: list[int]
+    tmp_path: Path,
+    write_position_deletes: WritePositionDeletes,
+    default_values: Any,
+    expect_ids: list[int],
+    position_deletes: bool,
 ) -> None:
     import pyarrow as pa
 
@@ -789,8 +868,14 @@ def test_scan_equality_deletes_key_missing_from_data_file(
         [(_iceberg_schema(k=(2, pa.int64())), None, [(delete, 2)])],
         {0: (1, [0]), 1: (1, [0])},
         default_values=default_values,
+        # Deletes the row of `d0` with id 2.
+        position_deletes=(
+            {0: [write_position_deletes(pl.Series([1]))]} if position_deletes else None
+        ),
     )
 
+    if position_deletes:
+        expect_ids = [x for x in expect_ids if x != 2]
     assert q.select("id").collect().to_series().to_list() == expect_ids
     # Only the key is read, and it is a constant in `d0`.
     assert q.select(pl.len()).collect().item() == len(expect_ids)
@@ -1059,6 +1144,19 @@ def _probe_lines(log: str) -> dict[int, str]:
         for m in re.finditer(
             r"^\[EqualityDeletes\]: scan_source_idx: (\d+), "
             r"(single pass(?:, filter: [^,]+)?|two passes \([^)]*\))",
+            log,
+            re.MULTILINE,
+        )
+    }
+
+
+def _mask_lines(log: str) -> dict[int, str]:
+    """The position mask of each data file that is read, by its index."""
+    return {
+        int(m[1]): m[2]
+        for m in re.finditer(
+            r"^\[ReaderStarter\]: scan_source_idx: (\d+): pre_slice_to_reader: .*, "
+            r"external_filter_mask: (None|\w+\(<\d+ deletions?>\))",
             log,
             re.MULTILINE,
         )
