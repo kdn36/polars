@@ -241,8 +241,8 @@ impl ReaderStarter {
                     }
                 }
 
-                // Only position deletes are known before the read. A file whose rows are all
-                // deleted by its equality deletes is read.
+                // Only the deletes in the mask are known before the read. A file whose equality
+                // deletes are probed in the read is read even if they delete all its rows.
                 if n_rows_in_file.num_rows()? == 0 {
                     skip_read_reason = Some("0 rows")
                 } else if pre_slice_this_file.as_ref().is_some_and(|phys_slice| {
