@@ -1098,27 +1098,28 @@ def test_scan_equality_deletes_read_path(
             position_deletes=position_deletes,
         )
 
-    ids = [1, 3, 4, 5, 6, 8]
-    expect = pl.LazyFrame({"id": ids, "v": [str(x) for x in ids]})
     cases: list[tuple[Callable[[pl.LazyFrame], pl.LazyFrame], str]] = [
         (lambda q: q, "single pass"),
         (_two_passes, "two passes (slice)"),
+        (lambda q: q.slice(-4, 3), "two passes (slice)"),
         # The filter takes the row index into the scan.
         (
             lambda q: q.with_row_index().filter(pl.col("v") != "x"),
             "two passes (row index)",
         ),
     ]
-    for query, path in cases:
-        out, log = _collect_verbose(query(scan()), plmonkeypatch, capfd)
-        assert_frame_equal(out, query(expect).collect())
-        assert _probe_lines(log) == {0: path, 1: path}
-
-    out, log = _collect_verbose(
-        scan({0: [write_position_deletes(pl.Series([0]))]}), plmonkeypatch, capfd
-    )
-    assert out["id"].to_list() == [3, 4, 5, 6, 8]
-    assert _probe_lines(log) == {0: "two passes (position deletes)", 1: "single pass"}
+    # Without and with position deletes in `d0`.
+    for position_deletes, ids in [
+        (None, [1, 3, 4, 5, 6, 8]),
+        ({0: [write_position_deletes(pl.Series([0]))]}, [3, 4, 5, 6, 8]),
+    ]:
+        expect = pl.LazyFrame({"id": ids, "v": [str(x) for x in ids]})
+        for query, path in cases:
+            out, log = _collect_verbose(
+                query(scan(position_deletes)), plmonkeypatch, capfd
+            )
+            assert_frame_equal(out, query(expect).collect())
+            assert _probe_lines(log) == {0: path, 1: path}
 
 
 _DELETED_IDS = {3, 17, 42, 150, 151, 197, 198, 199}

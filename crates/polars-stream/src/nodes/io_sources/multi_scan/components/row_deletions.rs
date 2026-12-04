@@ -225,28 +225,22 @@ impl DeletionFilesProvider {
                 }
                 let task_metrics = reader_builder.task_metrics.get().map(Arc::as_ref);
 
+                // Equality deletes are probed in the read of the file, or applied with the position
+                // deletes as one mask from a separate read of its keys (two passes).
+                let mut two_pass_equality = None;
+                let mut equality_probe = None;
                 if let Some(refs) = file_equality {
-                    let probe = if file_deletes.position.is_some() {
-                        Err("position deletes")
-                    } else {
-                        equality
-                            .as_ref()
-                            .expect("built when a source has equality deletes")
-                            .probe_init(
-                                scan_source_idx,
-                                refs,
-                                cloud_options.clone(),
-                                num_pipelines,
-                                task_metrics,
-                            )
-                    };
-                    match probe {
-                        Ok(probe) => {
-                            return FileDeletesInit {
-                                mask: None,
-                                equality_probe: Some(probe),
-                            };
-                        },
+                    match equality
+                        .as_ref()
+                        .expect("built when a source has equality deletes")
+                        .probe_init(
+                            scan_source_idx,
+                            refs,
+                            cloud_options.clone(),
+                            num_pipelines,
+                            task_metrics,
+                        ) {
+                        Ok(probe) => equality_probe = Some(probe),
                         Err(reason) => {
                             if verbose {
                                 eprintln!(
@@ -254,6 +248,7 @@ impl DeletionFilesProvider {
                                     two passes ({reason})"
                                 );
                             }
+                            two_pass_equality = Some(refs);
                         },
                     }
                 }
@@ -438,10 +433,15 @@ impl DeletionFilesProvider {
                     fut
                 });
 
-                let deletion_files_init_fut: MaskFuture = match file_equality {
+                let deletion_files_init_fut: MaskFuture = match two_pass_equality {
                     None => match position_fut {
                         Some(fut) => fut,
-                        None => return FileDeletesInit::default(),
+                        None => {
+                            return FileDeletesInit {
+                                mask: None,
+                                equality_probe,
+                            };
+                        },
                     },
                     Some(refs) => {
                         let equality = equality
@@ -504,7 +504,10 @@ impl DeletionFilesProvider {
                     },
                 ));
 
-                FileDeletesInit::mask(RowDeletionsInit::Initializing(handle))
+                FileDeletesInit {
+                    mask: Some(RowDeletionsInit::Initializing(handle)),
+                    equality_probe,
+                }
             },
 
             #[cfg(feature = "python")]
@@ -664,7 +667,7 @@ fn combine_masks(
     }
 }
 
-/// The deletes of a data file while they load.
+/// The deletes of a data file while they load. A file may have both.
 #[derive(Default)]
 pub struct FileDeletesInit {
     /// Deletes applied by row position.
