@@ -350,6 +350,8 @@ async fn finish_initialize_multi_scan_pipeline(
         None
     };
     let unordered_files = files_ordered_reason.is_none();
+    // Files drain in order and several are read at a time. Files with position and equality
+    // deletes then take two passes.
     let ordered_files = !unordered_files && max_concurrent_scans.min(n_effective_sources) > 1;
 
     // Row positions are only tracked with a row index or slice, so readers may start unordered.

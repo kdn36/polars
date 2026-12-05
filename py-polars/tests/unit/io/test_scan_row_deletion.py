@@ -918,24 +918,40 @@ def test_scan_equality_and_position_deletes_ordered_files(
             },
         )
 
-    # Several files drain in order: two passes.
-    out, log = _collect_verbose(scan(2), plmonkeypatch, capfd)
-    assert out["id"].to_list() == [3, 4, 6, 8]
     path = "two passes (position deletes, ordered files)"
-    assert _probe_lines(log) == {0: path, 1: path}
+    with plmonkeypatch.context() as cx:
+        # Two files are read at a time, also with one thread.
+        cx.setenv("POLARS_MAX_CONCURRENT_SCANS", "2")
 
-    # One file: a single pass.
+        # The rows are returned in order, so the files drain in order: two passes.
+        out, log = _collect_verbose(scan(2), plmonkeypatch, capfd)
+        assert out["id"].to_list() == [3, 4, 6, 8]
+        assert _probe_lines(log) == {0: path, 1: path}
+
+        # An aggregate takes its files in any order, unless they are local or the
+        # order is forced.
+        for env, agg_path in [
+            ({"POLARS_FORCE_ASYNC": "1"}, "single pass"),
+            ({"POLARS_FORCE_ASYNC": "0"}, path),
+            ({"POLARS_FORCE_ASYNC": "1", "POLARS_FORCE_ORDERED_MULTISCAN": "1"}, path),
+        ]:
+            with plmonkeypatch.context() as cx_agg:
+                for name, value in env.items():
+                    cx_agg.setenv(name, value)
+                out, log = _collect_verbose(
+                    scan(2).select(pl.col("id").sum(), pl.len()), plmonkeypatch, capfd
+                )
+            assert out.row(0) == (21, 4)
+            assert _probe_lines(log) == {0: agg_path, 1: agg_path}
+
+    # One file, or one file at a time: a single pass.
     out, log = _collect_verbose(scan(1), plmonkeypatch, capfd)
     assert out["id"].to_list() == [3, 4]
     assert _probe_lines(log) == {0: "single pass"}
-
-    # Files in any order: a single pass.
     with plmonkeypatch.context() as cx:
-        cx.setenv("POLARS_FORCE_ASYNC", "1")
-        out, log = _collect_verbose(
-            scan(2).select(pl.col("id").sum(), pl.len()), plmonkeypatch, capfd
-        )
-    assert out.row(0) == (21, 4)
+        cx.setenv("POLARS_MAX_CONCURRENT_SCANS", "1")
+        out, log = _collect_verbose(scan(2), plmonkeypatch, capfd)
+    assert out["id"].to_list() == [3, 4, 6, 8]
     assert _probe_lines(log) == {0: "single pass", 1: "single pass"}
 
 
@@ -999,7 +1015,8 @@ def test_scan_equality_deletes_key_missing_from_data_file(
         with plmonkeypatch.context() as cx:
             # Files in any order.
             cx.setenv("POLARS_FORCE_ASYNC", "1")
-            _, log = _collect_verbose(q.select(pl.len()), plmonkeypatch, capfd)
+            out, log = _collect_verbose(q.select(pl.len()), plmonkeypatch, capfd)
+        assert out.item() == len(expect_ids)
         assert _probe_lines(log) == {0: "single pass", 1: "single pass"}
         assert _mask_lines(log) == {0: "Iceberg(<1 deletion>)", 1: "None"}
 
@@ -1332,11 +1349,14 @@ def test_scan_equality_deletes_read_path(
     ]:
         expect = pl.LazyFrame({"id": ids, "v": [str(x) for x in ids]})
         for query, path in cases:
-            out, log = _collect_verbose(
-                query(scan(position_deletes)), plmonkeypatch, capfd
-            )
+            with plmonkeypatch.context() as cx:
+                # Two files are read at a time, also with one thread.
+                cx.setenv("POLARS_MAX_CONCURRENT_SCANS", "2")
+                out, log = _collect_verbose(
+                    query(scan(position_deletes)), plmonkeypatch, capfd
+                )
             assert_frame_equal(out, query(expect).collect())
-            # Local files drain in order.
+            # The rows are returned in order, so the files drain in order.
             first = (
                 "two passes (position deletes, ordered files)"
                 if position_deletes and path == "single pass"
