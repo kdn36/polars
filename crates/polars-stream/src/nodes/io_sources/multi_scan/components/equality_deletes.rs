@@ -61,6 +61,8 @@ pub struct SinglePassScan {
     pub projection_builder: ProjectionBuilder,
     /// Hidden key columns must not take these names.
     pub used_names: PlHashSet<PlSmallStr>,
+    /// Files drain in order, several read at a time.
+    pub ordered_files: bool,
 }
 
 impl EqualityDeletes {
@@ -159,11 +161,16 @@ impl EqualityDeletes {
         self: &Arc<Self>,
         scan_source_idx: usize,
         refs: &IcebergEqualityRefs,
+        position_deletes: bool,
         cloud_options: Option<Arc<CloudOptions>>,
         num_pipelines: usize,
         task_metrics: Option<&TaskMetricAggregator>,
     ) -> Result<EqualityProbeInit, &'static str> {
         let scan = self.single_pass.as_ref().map_err(|reason| *reason)?;
+        // Files with position deletes keep two passes while files drain in order.
+        if position_deletes && scan.ordered_files {
+            return Err("position deletes, ordered files");
+        }
         let groups = self.applicable_groups(refs);
         let key_schemas = &self.deletes.equality_groups;
         // `IcebergDeletionFiles::validate` has already checked the key types.

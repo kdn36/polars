@@ -12373,7 +12373,12 @@ def test_scan_iceberg_equality_and_position_deletes(
             check_row_order=False,
         )
 
-    _, log = _collect_verbose(pl.scan_iceberg(tbl), plmonkeypatch, capfd)
+    with plmonkeypatch.context() as cx:
+        # Files in any order.
+        cx.setenv("POLARS_FORCE_ASYNC", "1")
+        _, log = _collect_verbose(
+            pl.scan_iceberg(tbl).select(pl.len()), plmonkeypatch, capfd
+        )
     assert list(_probe_lines(log).values()) == ["single pass"] * len(masks)
     assert sorted(_mask_lines(log).values()) == masks
 

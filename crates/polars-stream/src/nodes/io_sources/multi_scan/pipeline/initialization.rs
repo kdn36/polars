@@ -350,6 +350,7 @@ async fn finish_initialize_multi_scan_pipeline(
         None
     };
     let unordered_files = files_ordered_reason.is_none();
+    let ordered_files = !unordered_files && max_concurrent_scans.min(n_effective_sources) > 1;
 
     // Row positions are only tracked with a row index or slice, so readers may start unordered.
     let init_ordered_reason = if !unordered_files {
@@ -414,7 +415,7 @@ async fn finish_initialize_multi_scan_pipeline(
         // The list of sources is captured so that in the case of Delta deletion vector,
         // the first callback has everything needed to request all deletion vectors.
         let deletion_files_provider =
-            DeletionFilesProvider::try_new(&config, &execution_state, io_metrics)?;
+            DeletionFilesProvider::try_new(&config, &execution_state, io_metrics, ordered_files)?;
 
         let init_futures = futures::stream::iter(range).map(move |scan_source_idx| {
             let sources = sources.clone();

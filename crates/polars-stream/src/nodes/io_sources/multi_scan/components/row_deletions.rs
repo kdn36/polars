@@ -83,6 +83,7 @@ impl DeletionFilesProvider {
         config: &MultiScanConfig,
         execution_state: &crate::execute::StreamingExecutionState,
         io_metrics: Option<Arc<IOMetrics>>,
+        ordered_files: bool,
     ) -> PolarsResult<Self> {
         let selected_sources = config.sources.clone();
         match config.deletion_files.clone() {
@@ -117,7 +118,7 @@ impl DeletionFilesProvider {
                         config.cast_columns_policy.clone(),
                         default_values.clone(),
                         *table_has_name_mapping,
-                        single_pass_scan(config)?,
+                        single_pass_scan(config, ordered_files)?,
                         config.verbose,
                     )?))
                 } else {
@@ -236,6 +237,7 @@ impl DeletionFilesProvider {
                         .probe_init(
                             scan_source_idx,
                             refs,
+                            file_deletes.position.is_some(),
                             cloud_options.clone(),
                             num_pipelines,
                             task_metrics,
@@ -576,6 +578,7 @@ type MaskFuture = std::pin::Pin<Box<dyn Future<Output = PolarsResult<ExternalFil
 #[cfg(feature = "parquet")]
 fn single_pass_scan(
     config: &MultiScanConfig,
+    ordered_files: bool,
 ) -> PolarsResult<Result<SinglePassScan, &'static str>> {
     use polars_plan::dsl::MissingColumnsPolicy;
 
@@ -604,6 +607,7 @@ fn single_pass_scan(
     Ok(Ok(SinglePassScan {
         projection_builder: config.file_projection_builder.clone(),
         used_names,
+        ordered_files,
     }))
 }
 
