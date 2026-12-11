@@ -26,21 +26,21 @@ pub(super) struct LineBatchDistributor {
     pub(super) use_async_prefetch: bool,
     /// Slice uncompressed input without copying it (local and in-memory input).
     pub(super) zero_copy: bool,
-    pub(super) slice_ramp: Option<SliceRamp>,
+    pub(super) batch_ramp: BatchRamp,
     pub(super) verbose: bool,
 }
 
 /// Growth of the read size per step: two steps take it from the initial to the ideal read size.
 const READ_SIZE_GROWTH: usize = 4;
 
-/// Read sizes of a slice that may end early: they grow once per round, not with every batch.
-pub(super) struct SliceRamp {
+/// Read sizes that grow once per `batches_per_round` batches sent, over the scan's files.
+pub(super) struct BatchRamp {
     /// Batches sent so far by the scan's files while their read size grows.
     pub(super) batches_sent: Arc<AtomicUsize>,
     pub(super) batches_per_round: usize,
 }
 
-impl SliceRamp {
+impl BatchRamp {
     /// The read size after `batches_sent` batches.
     fn read_size(&self, batches_sent: usize) -> usize {
         let rounds = u32::try_from(batches_sent / self.batches_per_round).unwrap_or(u32::MAX);
@@ -76,7 +76,7 @@ impl LineBatchDistributor {
             self.row_skipper,
             self.uncompressed_file_size_hint,
             use_prefetch_l2,
-            self.slice_ramp,
+            self.batch_ramp,
             self.verbose,
         )?;
 
@@ -102,7 +102,7 @@ impl LineBatchDistributor {
             uncompressed_file_size_hint,
             use_async_prefetch: _,
             zero_copy,
-            slice_ramp,
+            batch_ramp,
             verbose,
         } = self;
 
@@ -121,7 +121,7 @@ impl LineBatchDistributor {
                     row_skipper,
                     uncompressed_file_size_hint,
                     use_prefetch_l2,
-                    slice_ramp,
+                    batch_ramp,
                     verbose,
                 )?;
 
@@ -321,8 +321,8 @@ struct LineBatchProducer {
     full_input_opt: Option<(Buffer<u8>, usize)>,
     prev_leftover: Buffer<u8>,
     read_size: usize,
-    /// Without it, the read size grows with every slice read, skipped rows included.
-    slice_ramp: Option<SliceRamp>,
+    /// Grows the read size with the batches sent, so not with reads of skipped rows.
+    batch_ramp: BatchRamp,
     chunk_idx: usize,
     finished: bool,
 }
@@ -334,7 +334,7 @@ impl LineBatchProducer {
         row_skipper: RowSkipper,
         uncompressed_file_size_hint: Option<usize>,
         use_prefetch_l2: bool,
-        slice_ramp: Option<SliceRamp>,
+        batch_ramp: BatchRamp,
         verbose: bool,
     ) -> PolarsResult<Self> {
         let fixed_read_size = std::env::var("POLARS_FORCE_NDJSON_READ_SIZE")
@@ -345,10 +345,9 @@ impl LineBatchProducer {
             })
             .ok();
 
-        let read_size = match (fixed_read_size, &slice_ramp) {
-            (Some(x), _) => x.get(),
-            (None, Some(ramp)) => ramp.read_size(ramp.batches_sent.load(Ordering::Relaxed)),
-            (None, None) => ByteSourceReader::<ReaderSource>::initial_read_size(),
+        let read_size = match fixed_read_size {
+            Some(x) => x.get(),
+            None => batch_ramp.read_size(batch_ramp.batches_sent.load(Ordering::Relaxed)),
         };
 
         if verbose {
@@ -385,7 +384,7 @@ impl LineBatchProducer {
             full_input_opt,
             prev_leftover: Buffer::new(),
             read_size,
-            slice_ramp,
+            batch_ramp,
             chunk_idx: 0,
             finished: false,
         })
@@ -450,15 +449,10 @@ impl LineBatchProducer {
 
             if self.read_size < ByteSourceReader::<ReaderSource>::ideal_read_size()
                 && self.fixed_read_size.is_none()
+                && batch.is_some()
             {
-                match &self.slice_ramp {
-                    None => self.read_size *= READ_SIZE_GROWTH,
-                    Some(ramp) if batch.is_some() => {
-                        let sent = ramp.batches_sent.fetch_add(1, Ordering::Relaxed) + 1;
-                        self.read_size = self.read_size.max(ramp.read_size(sent));
-                    },
-                    Some(_) => {},
-                }
+                let sent = self.batch_ramp.batches_sent.fetch_add(1, Ordering::Relaxed) + 1;
+                self.read_size = self.read_size.max(self.batch_ramp.read_size(sent));
             }
 
             if batch.is_some() {

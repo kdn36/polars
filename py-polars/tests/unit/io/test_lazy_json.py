@@ -669,19 +669,23 @@ def test_scan_ndjson_reads_ramp_up(
 
 
 @pytest.mark.write_disk
-def test_scan_lines_slice_ramp_spans_files(
+def test_scan_lines_batch_ramp_spans_files(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    # A large slice grows its batches over the scan's files, not again in each file.
+    # Batches grow over the scan's files, not again in each file.
     plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
     plmonkeypatch.setenv("POLARS_MAX_THREADS", "4")
     plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
     paths = [tmp_path / f"{i}.ndjson" for i in range(8)]
+    frames = []
     for i, path in enumerate(paths):
         rows = pl.int_range(i * 10_000, (i + 1) * 10_000)
-        pl.select(a=rows, s=pl.lit("x" * 90)).write_ndjson(path)
+        frames.append(pl.select(a=rows, s=pl.lit("x" * 90)))
+        frames[-1].write_ndjson(path)
+    one_path = tmp_path / "one.ndjson"
+    pl.concat(frames).write_ndjson(one_path)
 
     def morsels(lf: pl.LazyFrame) -> int:
         capfd.readouterr()
@@ -691,8 +695,10 @@ def test_scan_lines_slice_ramp_spans_files(
         assert m is not None
         return int(m.group(1))
 
-    lf = pl.scan_lines(paths)
-    assert morsels(lf.head(10**9)) < 2 * morsels(lf)
+    lf, lf_one = pl.scan_lines(paths), pl.scan_lines(one_path)
+    assert morsels(lf_one) == morsels(lf_one.head(10**9))
+    assert morsels(lf) < 2 * morsels(lf_one)
+    assert morsels(lf.head(10**9)) < 2 * morsels(lf_one)
 
 
 @pytest.mark.write_disk

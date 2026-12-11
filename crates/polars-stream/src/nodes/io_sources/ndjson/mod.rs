@@ -37,7 +37,7 @@ use crate::nodes::compute_node_prelude::*;
 use crate::nodes::io_sources::multi_scan::reader_interface::Projection;
 use crate::nodes::io_sources::multi_scan::reader_interface::output::FileReaderOutputSend;
 use crate::nodes::io_sources::ndjson::chunk_reader::ChunkReaderBuilder;
-use crate::nodes::io_sources::ndjson::line_batch_distributor::{RowSkipper, SliceRamp};
+use crate::nodes::io_sources::ndjson::line_batch_distributor::{BatchRamp, RowSkipper};
 use crate::nodes::{MorselSeq, TaskPriority};
 use crate::utils::tokio_handle_ext;
 pub(super) mod chunk_reader;
@@ -61,8 +61,8 @@ pub struct NDJsonFileReader {
     pub init_data: Option<InitializedState>,
     pub io_metrics: OptIOMetrics,
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
-    /// Batches sent by the scan's sliced reads, see [`SliceRamp`].
-    pub slice_ramp_batches: Arc<AtomicUsize>,
+    /// Batches sent by the scan's files while their read size grows, see [`BatchRamp`].
+    pub ramp_batches: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -234,13 +234,16 @@ impl FileReader for NDJsonFileReader {
 
         // Rows before the offset of a positive slice are skipped by the line batch distributor.
         let limit = pre_slice.and_then(|x| x.len());
-        // A slice that may end early starts with small batches, to read little beyond its rows.
-        // A count of all rows reads everything.
-        let slice_ramp =
-            ((is_negative_slice || limit.is_some()) && !needs_total_row_count).then(|| SliceRamp {
-                batches_sent: Arc::clone(&self.slice_ramp_batches),
-                batches_per_round: BATCHES_HELD_PER_WORKER * num_pipelines,
-            });
+        // Batches grow once per round, so a scan that stops early has read little.
+        let batch_ramp = BatchRamp {
+            // A row count does not use up the small batches of the rows read after it.
+            batches_sent: if is_empty_slice {
+                Default::default()
+            } else {
+                Arc::clone(&self.ramp_batches)
+            },
+            batches_per_round: BATCHES_HELD_PER_WORKER * num_pipelines,
+        };
         let needs_ordered_output = is_negative_slice || limit.is_some() || row_index.is_some();
 
         // Note: This counts from the end of file for negative slice.
@@ -494,7 +497,7 @@ impl FileReader for NDJsonFileReader {
                 uncompressed_file_size_hint,
                 use_async_prefetch,
                 zero_copy,
-                slice_ramp,
+                batch_ramp,
                 verbose,
             }
             .run(),
