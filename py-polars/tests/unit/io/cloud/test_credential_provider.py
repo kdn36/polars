@@ -13,6 +13,7 @@ import pytest
 import polars as pl
 import polars.io.cloud.credential_provider
 import polars.io.cloud.credential_provider._builder as credential_provider_builder
+from polars.exceptions import ComputeError
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import (
     AutoInit,
@@ -25,6 +26,7 @@ from polars.io.cloud.credential_provider._providers import (
     UserProvidedGCPToken,
 )
 from tests.conftest import PlMonkeyPatch
+from tests.unit.io.cloud.conftest import CountingS3
 
 
 @pytest.mark.parametrize(
@@ -1228,3 +1230,54 @@ def test_cache_user_credential_provider_pickle(
         q.collect()
     capture = capfd.readouterr().err
     assert capture.count("build object-store") == 1  # rebuild only
+
+
+@pytest.mark.write_disk
+def test_sql_reads_aws_profile_through_boto3(
+    s3: CountingS3, tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        plmonkeypatch.delenv(name)
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        '{"Version": 1, "AccessKeyId": "process-key", "SecretAccessKey": "x"}'
+    )
+    program = f"print(open('{credentials.as_posix()}').read())"
+    config = tmp_path / "config"
+    config.write_text(
+        f"[profile p]\nregion = us-east-1\nendpoint_url = {s3.endpoint}\n"
+        f'credential_process = "{sys.executable}" -c "{program}"\n'
+    )
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_PROFILE", "p")
+    # Comes first for boto3, not for the AWS CLI.
+    plmonkeypatch.setenv("AWS_DEFAULT_PROFILE", "other")
+
+    # A store without options is cached by bucket.
+    bucket = f"b{uuid.uuid4().hex}"
+    s3.client.create_bucket(Bucket=bucket)
+    f = io.BytesIO()
+    pl.DataFrame({"a": [1]}).write_parquet(f)
+    s3.client.put_object(Bucket=bucket, Key="f.parquet", Body=f.getvalue())
+    logins: set[str] = set()
+    s3.on_request = lambda environ: logins.add(environ["HTTP_AUTHORIZATION"])
+
+    path = f"s3://{bucket}/f.parquet"
+    for url in [path, f"https://{bucket}.s3.us-east-1.amazonaws.com/f.parquet"]:
+        logins.clear()
+        sql = f"SELECT * FROM read_parquet('{url}')"
+        out = pl.SQLContext().execute(sql, eager=True)
+        assert out["a"].to_list() == [1]
+        assert logins
+        assert all("Credential=process-key/" in login for login in logins)
+
+    # Without a provider, by choice.
+    with pytest.raises(ComputeError, match="`credential_process`"):
+        pl.scan_parquet(path, credential_provider=None).collect()
+    bucket = f"b{uuid.uuid4().hex}"
+    sql = f"SELECT * FROM read_parquet('s3://{bucket}/f.parquet')"
+    with pl.Config() as config_context:
+        config_context.set_default_credential_provider(None)
+        with pytest.raises(ComputeError, match="`credential_process`"):
+            pl.SQLContext().execute(sql, eager=True)

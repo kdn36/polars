@@ -128,7 +128,7 @@ impl CloudOptions {
             retry_config: CloudRetryConfig::default(),
             rate_limit_config: CloudRateLimitConfig::default(),
             #[cfg(feature = "cloud")]
-            credential_provider: None,
+            credential_provider: Some(PlCredentialProvider::Default),
         });
 
         &DEFAULT
@@ -484,20 +484,9 @@ impl CloudOptions {
             }
         }
 
-        // A Python provider may step aside.
         let provider_signs = match &opt_credential_provider {
-            #[cfg(feature = "python")]
-            Some(PlCredentialProvider::Python(object)) => pyo3::Python::attach(|py| {
-                let Ok(func_object) = object
-                    .unwrap_as_provider_ref()
-                    .getattr(py, "_can_use_as_provider")
-                else {
-                    return PolarsResult::Ok(true);
-                };
-
-                Ok(func_object.call0(py)?.extract::<bool>(py).unwrap())
-            })?,
-            provider => provider.is_some(),
+            Some(provider) => provider.can_sign()?,
+            None => false,
         };
 
         // The selected profile's keys, region and endpoint, for what is still unset.
@@ -575,6 +564,19 @@ impl CloudOptions {
                 };
                 #[cfg(not(feature = "aws-config"))]
                 let native: Option<object_store::aws::AwsCredentialProvider> = None;
+                // Read by boto3.
+                #[cfg(feature = "python")]
+                let native = match native {
+                    None if matches!(
+                        self.credential_provider,
+                        Some(PlCredentialProvider::Default)
+                    ) && profile.source(web_identity).is_some() =>
+                    {
+                        PlCredentialProvider::aws_profile(&profile.name, clear_cached_credentials)?
+                            .map(|provider| provider.into_aws_provider())
+                    },
+                    native => native,
+                };
                 if native.is_some() {
                     native
                 } else if let Some(err) = profile.error(web_identity) {

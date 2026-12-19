@@ -30,6 +30,8 @@ pub enum PlCredentialProvider {
     /// Configuration for `credential_provider="auto"`. This is plain data, the provider is built
     /// from it by name on the side that executes the query.
     AutoInit(AutoInitConfig),
+    /// Nobody chose: the AWS SDK if it is built in, else boto3 if there is a Python.
+    Default,
 }
 
 /// Inputs of an auto-initialized credential provider, extracted from `storage_options` and the
@@ -105,6 +107,7 @@ impl PlCredentialProvider {
                 .try_into_initialized(clear_cached_credentials)?
                 .map(Self::Python)),
             Self::AutoInit(config) => config.try_into_initialized(clear_cached_credentials),
+            Self::Default => Ok(None),
         }
     }
 
@@ -123,7 +126,60 @@ impl PlCredentialProvider {
                 out.extend_from_slice(blake3::hash(&json).as_bytes());
                 Ok(out)
             },
+            Self::Default => Ok(b"default".to_vec()),
         }
+    }
+}
+
+#[cfg(feature = "aws")]
+impl PlCredentialProvider {
+    /// Whether this initialized provider has credentials. A Python provider may step aside.
+    pub(super) fn can_sign(&self) -> PolarsResult<bool> {
+        match self {
+            #[cfg(feature = "python")]
+            Self::Python(object) => pyo3::Python::attach(|py| {
+                let Ok(func_object) = object
+                    .unwrap_as_provider_ref()
+                    .getattr(py, "_can_use_as_provider")
+                else {
+                    return Ok(true);
+                };
+
+                Ok(func_object.call0(py)?.extract::<bool>(py).unwrap())
+            }),
+            _ => Ok(true),
+        }
+    }
+
+    /// The credentials of an AWS profile, as boto3 reads them. `None` if the user changed the
+    /// default credential provider.
+    #[cfg(feature = "python")]
+    pub(super) fn aws_profile(
+        name: &str,
+        clear_cached_credentials: bool,
+    ) -> PolarsResult<Option<Self>> {
+        use pyo3::types::PyAnyMethods;
+
+        // A Rust program may have no Python.
+        let is_auto = pyo3::Python::try_attach(|py| {
+            py.import("polars.io.cloud.credential_provider._builder")?
+                .getattr("DEFAULT_CREDENTIAL_PROVIDER")?
+                .eq("auto")
+        });
+        if !is_auto.is_some_and(|is_auto| is_auto.unwrap_or(false)) {
+            return Ok(None);
+        }
+        let config = AutoInitConfig::Aws {
+            profile_name: Some(name.into()),
+            region_name: None,
+            auto_init_unhandled_key: None,
+            storage_options: BTreeMap::new(),
+        };
+        let provider = config.try_into_initialized(clear_cached_credentials)?;
+        Ok(match provider {
+            Some(provider) if provider.can_sign()? => Some(provider),
+            _ => None,
+        })
     }
 }
 
@@ -252,7 +308,9 @@ impl IntoCredentialProvider for PlCredentialProvider {
             Self::Function(v) => v.into_aws_provider(),
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_aws_provider(),
-            Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::AutoInit(_) | Self::Default => {
+                unreachable!("credential provider was not initialized")
+            },
         }
     }
 
@@ -262,7 +320,9 @@ impl IntoCredentialProvider for PlCredentialProvider {
             Self::Function(v) => v.into_azure_provider(),
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_azure_provider(),
-            Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::AutoInit(_) | Self::Default => {
+                unreachable!("credential provider was not initialized")
+            },
         }
     }
 
@@ -272,7 +332,9 @@ impl IntoCredentialProvider for PlCredentialProvider {
             Self::Function(v) => v.into_gcp_provider(),
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_gcp_provider(),
-            Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::AutoInit(_) | Self::Default => {
+                unreachable!("credential provider was not initialized")
+            },
         }
     }
 
@@ -281,7 +343,9 @@ impl IntoCredentialProvider for PlCredentialProvider {
             Self::Function(v) => v.storage_update_options(),
             #[cfg(feature = "python")]
             Self::Python(v) => v.storage_update_options(),
-            Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::AutoInit(_) | Self::Default => {
+                unreachable!("credential provider was not initialized")
+            },
         }
     }
 }
@@ -459,6 +523,7 @@ enum SerializedCredentialProvider {
     #[cfg(not(feature = "python"))]
     Provider(RequiresPython),
     AutoInit(AutoInitConfig),
+    Default,
 }
 
 #[cfg(all(feature = "serde", not(feature = "python")))]
@@ -507,6 +572,7 @@ impl<'de> serde::Deserialize<'de> for PlCredentialProvider {
                 SerializedCredentialProvider::Builder(v)
                 | SerializedCredentialProvider::Provider(v) => match v {},
                 SerializedCredentialProvider::AutoInit(v) => Self::AutoInit(v),
+                SerializedCredentialProvider::Default => Self::Default,
             },
         )
     }
@@ -533,6 +599,7 @@ impl serde::Serialize for PlCredentialProvider {
                 SerializedCredentialProvider::Provider(v.clone())
             },
             Self::AutoInit(v) => SerializedCredentialProvider::AutoInit(v.clone()),
+            Self::Default => SerializedCredentialProvider::Default,
         };
 
         v.serialize(serializer)
@@ -557,6 +624,7 @@ impl schemars::JsonSchema for PlCredentialProvider {
             Builder(Vec<u8>),
             Provider(Vec<u8>),
             AutoInit(AutoInitConfig),
+            Default,
         }
 
         CredentialProviderSchema::json_schema(generator)
