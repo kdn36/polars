@@ -2575,6 +2575,36 @@ def _iceberg_plugin_files_for_testing(
 # Why file statistics can be those of other columns, if they can.
 def _iceberg_reused_name(mapping: str, schemas: pylist[str]) -> str | None: ...
 
+class PyIcebergTable:
+    def __init__(
+        self,
+        capsule: Any,
+        *,
+        metadata_location: str,
+        snapshot_id: int | None,
+        storage_options: Any,
+        credential_provider: Any,
+        metadata_cache: PyIcebergMetadataFileCache | None,
+        metadata_cache_scope: str | None,
+    ) -> None: ...
+    def schema(self) -> dict[str, Any]: ...
+    def properties(self) -> dict[str, str]: ...
+    def metadata_bytes(self) -> bytes: ...
+    def scan(
+        self,
+        *,
+        limit: int | None,
+        projection: pylist[str] | None,
+        filter_columns: pylist[str] | None,
+        statistics_columns: pylist[str] | None,
+        row_filter: str | None,
+        testing_fail: str | None,
+        storage_options: Any,
+        credential_provider: Any,
+        metadata_cache: PyIcebergMetadataFileCache | None,
+        metadata_cache_scope: str | None,
+    ) -> PyLazyFrame: ...
+
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...
     @property
