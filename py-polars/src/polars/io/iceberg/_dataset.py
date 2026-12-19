@@ -51,6 +51,7 @@ from polars.io.iceberg._utils import (
     filter_for_truncate_overflow,
     filter_with_nan_ordering,
     name_mapping_by_field_id,
+    reused_name_reason,
     try_convert_pyarrow_predicate,
 )
 from polars.io.scan_options.cast_options import ScanCastOptions
@@ -639,10 +640,21 @@ class IcebergScanResolver:
                 ]
 
         iceberg_table_filter = None
+        # Workaround for reused column names (#30689): no file statistics.
+        untrusted_statistics = (
+            reused_name_reason(tbl)
+            if self.use_metadata_statistics
+            and (pyarrow_predicate or filter_columns or statistics_columns)
+            else None
+        )
+        if untrusted_statistics is not None:
+            filter_columns = statistics_columns = None
+            snapshot_id_key += ":no-statistics"
 
         if (
             pyarrow_predicate is not None
             and self.use_metadata_statistics
+            and untrusted_statistics is None
             and self.use_pyiceberg_filter
         ):
             iceberg_table_filter = try_convert_pyarrow_predicate(
@@ -694,6 +706,12 @@ class IcebergScanResolver:
                 )
 
             return None
+
+        if verbose and untrusted_statistics is not None:
+            eprint(
+                "IcebergScanResolver: to_dataset_scan(): not using file statistics, "
+                f"more files may be read: {untrusted_statistics}"
+            )
 
         # Take from parameter first then envvar
         reader_override = self.reader_override or os.getenv(
